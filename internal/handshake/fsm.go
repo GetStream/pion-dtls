@@ -60,21 +60,35 @@ func notifyAlert(ctx context.Context, conn Conn, dtlsAlert *alert.Alert, err err
 	return err
 }
 
-func handleRetransmitTimeout(retransmit bool, retransmitInterval *time.Duration, cfg *dtlsconfig.HandshakeConfig) State {
+// resetRetransmitInterval restarts the retransmission backoff from the configured interval,
+// which base records.
+func resetRetransmitInterval(retransmitInterval, base *time.Duration, cfg *dtlsconfig.HandshakeConfig) {
+	*base = cfg.RetransmitInterval()
+	*retransmitInterval = *base
+}
+
+func handleRetransmitTimeout(retransmit bool, retransmitInterval, base *time.Duration, cfg *dtlsconfig.HandshakeConfig) State {
+	if *base != cfg.RetransmitInterval() {
+		// The interval changed while the flight was pending: back off from the new one.
+		resetRetransmitInterval(retransmitInterval, base, cfg)
+	}
 	if !retransmit {
 		return StateWaiting
 	}
-
-	// Clamp before doubling, preserving configured intervals above the normal cap.
-	if !cfg.DisableRetransmitBackoff && *retransmitInterval < time.Minute {
-		*retransmitInterval = min(*retransmitInterval, 30*time.Second) * 2
-	}
+	backoffRetransmitInterval(retransmitInterval, cfg)
 
 	return StateSending
 }
 
-func handleWaitCancellation(retransmitInterval *time.Duration, cfg *dtlsconfig.HandshakeConfig, err error) (State, error) {
-	*retransmitInterval = cfg.InitialRetransmitInterval
+func backoffRetransmitInterval(retransmitInterval *time.Duration, cfg *dtlsconfig.HandshakeConfig) {
+	// Clamp before doubling, preserving configured intervals above the normal cap.
+	if !cfg.DisableRetransmitBackoff && *retransmitInterval < time.Minute {
+		*retransmitInterval = min(*retransmitInterval, 30*time.Second) * 2
+	}
+}
+
+func handleWaitCancellation(retransmitInterval, base *time.Duration, cfg *dtlsconfig.HandshakeConfig, err error) (State, error) {
+	resetRetransmitInterval(retransmitInterval, base, cfg)
 
 	return StateErrored, err
 }
@@ -83,7 +97,7 @@ func backoffPeerRetransmit(after *time.Time, interval *time.Duration, cfg *dtlsc
 	if *interval == 0 {
 		*interval = time.Second
 	} else {
-		handleRetransmitTimeout(true, interval, cfg)
+		backoffRetransmitInterval(interval, cfg)
 	}
 	*after = time.Now().Add(*interval)
 }
