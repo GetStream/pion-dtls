@@ -3093,7 +3093,8 @@ func (c *Conn) resumeOfferedSession12(session *dtlsstate.Session) {
 }
 
 func (c *Conn) waitVersionNegotiation(ctx context.Context, pkts []*dtlsflight.Outbound) ([]*dtlsflight.Outbound, error) {
-	interval := c.handshakeConfig.InitialRetransmitInterval
+	base := c.handshakeConfig.RetransmitInterval()
+	interval := base
 	// Preserve the flight's retry deadline across reads, including discarded datagrams.
 	// DTLS 1.2: partial reads do not reset the timer:
 	// https://www.rfc-editor.org/rfc/rfc6347.html#section-4.2.4
@@ -3102,6 +3103,11 @@ func (c *Conn) waitVersionNegotiation(ctx context.Context, pkts []*dtlsflight.Ou
 	// https://www.rfc-editor.org/rfc/rfc9147.html#section-5.8.1
 	retryDeadline := time.Now().Add(interval)
 	for {
+		if changed := c.handshakeConfig.RetransmitInterval(); changed != base {
+			// DetachedConn.SetRetransmitInterval: reschedule from now and back off from the new interval.
+			base, interval = changed, changed
+			retryDeadline = time.Now().Add(interval)
+		}
 		timedOut, err := c.readVersionNegotiationResponse(ctx, time.Until(retryDeadline))
 		if err != nil {
 			return nil, err
@@ -3109,6 +3115,9 @@ func (c *Conn) waitVersionNegotiation(ctx context.Context, pkts []*dtlsflight.Ou
 		if timedOut {
 			if err := c.writePackets(ctx, pkts); err != nil {
 				return nil, err
+			}
+			if changed := c.handshakeConfig.RetransmitInterval(); changed != base {
+				base, interval = changed, changed
 			}
 			if !c.handshakeConfig.DisableRetransmitBackoff {
 				interval = min(2*interval, 60*time.Second)

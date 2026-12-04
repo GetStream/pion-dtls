@@ -77,6 +77,7 @@ type fsm13 struct {
 	flights                []*dtlsflight.Outbound
 	retransmit             bool
 	retransmitInterval     time.Duration
+	retransmitBase         time.Duration
 	retransmitAt           time.Time
 	peerRetransmitAfter    time.Time
 	peerRetransmitInterval time.Duration
@@ -108,7 +109,8 @@ func newFSM13WithEstablishment(state *dtlsstate.State13, cache *dtlsflight.Cache
 		flights:            initialFlights,
 		retransmit:         initialFlights != nil,
 		handshakeContext:   handshakeContext{state: state, cache: cache, cfg: cfg, transcript: initialTranscript},
-		retransmitInterval: cfg.InitialRetransmitInterval,
+		retransmitInterval: cfg.RetransmitInterval(),
+		retransmitBase:     cfg.RetransmitInterval(),
 		closed:             make(chan struct{}),
 		establishment:      establishment,
 		postHandshake:      newPostHandshake(handshakeContext{state: state, cache: cache, cfg: cfg, transcript: initialTranscript}),
@@ -287,7 +289,7 @@ func (s *fsm13) prepare(ctx context.Context, conn Conn) (nextState State, err er
 	}
 
 	s.flights = pkts
-	s.retransmitInterval = s.cfg.InitialRetransmitInterval
+	resetRetransmitInterval(&s.retransmitInterval, &s.retransmitBase, s.cfg)
 	s.peerRetransmitAfter = time.Time{}
 	s.peerRetransmitInterval = 0
 	s.prepareFlightACKTracking(s.flights, s.retransmit)
@@ -354,7 +356,7 @@ func (s *fsm13) wait(ctx context.Context, conn Conn) (State, error) {
 		case <-retransmitTimer.C():
 			return s.retransmitTimeout(), nil
 		case <-ctx.Done():
-			return handleWaitCancellation(&s.retransmitInterval, s.cfg, ctx.Err())
+			return handleWaitCancellation(&s.retransmitInterval, &s.retransmitBase, s.cfg, ctx.Err())
 		}
 	}
 }
@@ -424,7 +426,7 @@ func (s *fsm13) handleReceivedFlight(
 	s.received.retain(received)
 	ackResult := s.flightACK.acknowledge(received.ACKs)
 	if len(ackResult.Messages) != 0 {
-		s.retransmitInterval = s.cfg.InitialRetransmitInterval
+		resetRetransmitInterval(&s.retransmitInterval, &s.retransmitBase, s.cfg)
 	}
 	s.applyACKProgress(ackResult)
 	if s.currentFlight.IsLastSendFlight() {
@@ -560,7 +562,7 @@ func (s *fsm13) transitionAfterACK(result ACKResult, peerRetransmit bool) receiv
 	}
 	if len(result.Messages) != 0 {
 		return receivedFlightTransition{
-			state: handleRetransmitTimeout(s.retransmit, &s.retransmitInterval, s.cfg),
+			state: handleRetransmitTimeout(s.retransmit, &s.retransmitInterval, &s.retransmitBase, s.cfg),
 		}
 	}
 	if (result.Empty || peerRetransmit) && s.retransmit {
@@ -575,7 +577,7 @@ func (s *fsm13) retransmitTimeout() State {
 		backoffPeerRetransmit(&s.peerRetransmitAfter, &s.peerRetransmitInterval, s.cfg)
 	}
 
-	return handleRetransmitTimeout(s.retransmit, &s.retransmitInterval, s.cfg)
+	return handleRetransmitTimeout(s.retransmit, &s.retransmitInterval, &s.retransmitBase, s.cfg)
 }
 
 func (s *fsm13) peerRetransmit() State {

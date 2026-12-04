@@ -56,6 +56,7 @@ type fsm12 struct {
 	flights                []*dtlsflight.Outbound
 	retransmit             bool
 	retransmitInterval     time.Duration
+	retransmitBase         time.Duration
 	peerRetransmitAfter    time.Time
 	peerRetransmitInterval time.Duration
 	state                  *dtlsstate.State12
@@ -67,7 +68,7 @@ type fsm12 struct {
 }
 
 func NewFSM12(state *dtlsstate.State12, cache *dtlsflight.Cache, cfg *dtlsconfig.HandshakeConfig, initialFlight dtlsflight12.Flight, initialFlights []*dtlsflight.Outbound, establishment *Establishment) FSM {
-	return &fsm12{currentFlight: initialFlight, flights: initialFlights, retransmit: initialFlights != nil, state: state, cache: cache, cfg: cfg, retransmitInterval: cfg.InitialRetransmitInterval, closed: make(chan struct{}), establishment: establishment}
+	return &fsm12{currentFlight: initialFlight, flights: initialFlights, retransmit: initialFlights != nil, state: state, cache: cache, cfg: cfg, retransmitInterval: cfg.RetransmitInterval(), retransmitBase: cfg.RetransmitInterval(), closed: make(chan struct{}), establishment: establishment}
 }
 
 func (s *fsm12) Run(ctx context.Context, conn Conn, initialState State) error {
@@ -175,9 +176,9 @@ func (s *fsm12) wait(ctx context.Context, conn Conn) (State, error) {
 				s.backoffPeerRetransmit()
 			}
 
-			return handleRetransmitTimeout(s.retransmit, &s.retransmitInterval, s.cfg), nil
+			return handleRetransmitTimeout(s.retransmit, &s.retransmitInterval, &s.retransmitBase, s.cfg), nil
 		case <-ctx.Done():
-			return handleWaitCancellation(&s.retransmitInterval, s.cfg, ctx.Err())
+			return handleWaitCancellation(&s.retransmitInterval, &s.retransmitBase, s.cfg, ctx.Err())
 		}
 	}
 }
@@ -242,12 +243,12 @@ func (s *fsm12) handleWaitingFlight(ctx context.Context, conn Conn, state RecvHa
 		// A new cookie must not bypass or reset the retry backoff.
 		select {
 		case <-retransmitTimer.C():
-			handleRetransmitTimeout(true, &s.retransmitInterval, s.cfg)
+			handleRetransmitTimeout(true, &s.retransmitInterval, &s.retransmitBase, s.cfg)
 		case <-ctx.Done():
-			return handleWaitCancellation(&s.retransmitInterval, s.cfg, ctx.Err())
+			return handleWaitCancellation(&s.retransmitInterval, &s.retransmitBase, s.cfg, ctx.Err())
 		}
 	} else if !state.IsRetransmit {
-		s.retransmitInterval = s.cfg.InitialRetransmitInterval
+		resetRetransmitInterval(&s.retransmitInterval, &s.retransmitBase, s.cfg)
 	}
 	s.cfg.Log.Tracef("[handshake:%s] %s -> %s", sideString(s.state.IsClient), s.currentFlight.String(), nextFlight.String())
 	if nextFlight.IsLastRecvFlight() && s.currentFlight == nextFlight {
