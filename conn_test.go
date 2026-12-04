@@ -663,11 +663,16 @@ func TestSelectRemoteVersionActivatesChosenState(t *testing.T) {
 type connWithCallback struct {
 	*packetTestConn
 	onWrite func([]byte)
+	// drop reports whether a write is lost on the wire.
+	drop func([]byte) bool
 }
 
 func (c *connWithCallback) WriteTo(b []byte, addr net.Addr) (int, error) {
 	if c.onWrite != nil {
 		c.onWrite(b)
+	}
+	if c.drop != nil && c.drop(b) {
+		return len(b), nil
 	}
 
 	return c.packetTestConn.WriteTo(b, addr)
