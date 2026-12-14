@@ -2352,12 +2352,8 @@ func TestDiscardMalformedDatagrams(t *testing.T) {
 
 // webrtc-rs and old pion servers send supported_groups in the DTLS 1.2
 // ServerHello; the client must ignore it, as BoringSSL and OpenSSL do.
+// A WARP client offers DTLS 1.2-1.3 and a webrtc-rs server answers 1.2.
 func TestHandshake12AcceptsSupportedGroupsInServerHello(t *testing.T) {
-	t.Cleanup(test.CheckRoutines(t))
-	defer test.TimeOut(10 * time.Second).Stop()
-
-	certificate, err := selfsign.GenerateSelfSigned()
-	require.NoError(t, err)
 	addSupportedGroups := func(serverHello handshake.MessageServerHello) handshake.Message {
 		serverHello.Extensions = append(serverHello.Extensions, &extension.SupportedGroups{
 			Groups: []elliptic.Curve{elliptic.P256, elliptic.X25519, elliptic.P384},
@@ -2365,13 +2361,38 @@ func TestHandshake12AcceptsSupportedGroupsInServerHello(t *testing.T) {
 
 		return &serverHello
 	}
-	client, server := handshakePair(t,
-		[]ClientOption{WithInsecureSkipVerify(true), WithMaxVersion(protocol.Version1_2)},
-		[]ServerOption{WithCertificates(certificate), WithMaxVersion(protocol.Version1_2), WithServerHelloMessageHook(addSupportedGroups)},
-	)
-	for _, result := range []handshakeResult{client, server} {
-		require.NoError(t, result.configErr)
-		require.NoError(t, result.handshakeError)
+	for _, tc := range []struct {
+		name          string
+		clientOptions []ClientOption
+	}{
+		{
+			name:          "client offers DTLS 1.2",
+			clientOptions: []ClientOption{WithInsecureSkipVerify(true), WithMaxVersion(protocol.Version1_2)},
+		},
+		{
+			name: "client offers DTLS 1.2-1.3",
+			clientOptions: []ClientOption{
+				WithInsecureSkipVerify(true),
+				WithMaxVersion(protocol.Version1_3),
+				WithEllipticCurves(elliptic.X25519, elliptic.X25519MLKEM768, elliptic.P384, elliptic.P256),
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Cleanup(test.CheckRoutines(t))
+			defer test.TimeOut(10 * time.Second).Stop()
+
+			certificate, err := selfsign.GenerateSelfSigned()
+			require.NoError(t, err)
+			client, server := handshakePair(t,
+				tc.clientOptions,
+				[]ServerOption{WithCertificates(certificate), WithMaxVersion(protocol.Version1_2), WithServerHelloMessageHook(addSupportedGroups)},
+			)
+			for _, result := range []handshakeResult{client, server} {
+				require.NoError(t, result.configErr)
+				require.NoError(t, result.handshakeError)
+			}
+		})
 	}
 }
 
