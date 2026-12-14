@@ -88,7 +88,13 @@ var extensionRegistry = map[extension.Type]map[Context]extensionPayloadFactory{
 		ContextServerHello12:       func() extensionPayloadValue { return &extension.ServerNameAck{} },
 		ContextEncryptedExtensions: func() extensionPayloadValue { return &extension.ServerNameAck{} },
 	},
-	extension.TypeSupportedGroups:       {ContextClientHello: func() extensionPayloadValue { return &extension.SupportedGroups{} }, ContextEncryptedExtensions: func() extensionPayloadValue { return &extension.SupportedGroups{} }},
+	extension.TypeSupportedGroups: {
+		ContextClientHello: func() extensionPayloadValue { return &extension.SupportedGroups{} },
+		// No DTLS 1.2 RFC defines it here, but some servers (webrtc-rs, old
+		// pion, BigIP) send it. BoringSSL and OpenSSL ignore it; keep it raw.
+		ContextServerHello12:       nil,
+		ContextEncryptedExtensions: func() extensionPayloadValue { return &extension.SupportedGroups{} },
+	},
 	extension.TypeSupportedPointFormats: {ContextClientHello: func() extensionPayloadValue { return &extension12.SupportedPointFormats{} }, ContextServerHello12: func() extensionPayloadValue { return &extension12.SupportedPointFormats{} }},
 	extension.TypeSignatureAlgorithms:   {ContextClientHello: func() extensionPayloadValue { return &extension.SignatureAlgorithms{} }, ContextCertificateRequest: func() extensionPayloadValue { return &extension.SignatureAlgorithms{} }},
 	extension.TypeUseSRTP: {

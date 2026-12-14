@@ -663,11 +663,16 @@ func TestSelectRemoteVersionActivatesChosenState(t *testing.T) {
 type connWithCallback struct {
 	*packetTestConn
 	onWrite func([]byte)
+	// drop reports whether a write is lost on the wire.
+	drop func([]byte) bool
 }
 
 func (c *connWithCallback) WriteTo(b []byte, addr net.Addr) (int, error) {
 	if c.onWrite != nil {
 		c.onWrite(b)
+	}
+	if c.drop != nil && c.drop(b) {
+		return len(b), nil
 	}
 
 	return c.packetTestConn.WriteTo(b, addr)
@@ -2079,6 +2084,58 @@ func TestDetachedConnEventReadyCoalesces(t *testing.T) {
 	requireDetachedEventReady(t, conn)
 }
 
+func TestDetachedConnSetRetransmitInterval(t *testing.T) {
+	for name, versions := range map[string][2]protocol.Version{
+		"DTLS12":    {protocol.Version1_2, protocol.Version1_2},
+		"DTLS13":    {protocol.Version1_3, protocol.Version1_3},
+		"DualStack": {protocol.Version1_2, protocol.Version1_3},
+	} {
+		t.Run(name, func(t *testing.T) {
+			client, err := DetachedClient(
+				&net.UDPAddr{IP: net.IPv4(192, 0, 2, 2), Port: 5555},
+				WithInsecureSkipVerify(true),
+				WithMinVersion(versions[0]),
+				WithMaxVersion(versions[1]),
+				WithFlightInterval(time.Hour),
+			)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = client.Close() })
+			require.ErrorIs(t, client.SetRetransmitInterval(0), dtlserrors.ErrInvalidFlightInterval)
+
+			require.NoError(t, client.Start(t.Context()))
+			require.Equal(t, 1, countDetachedWrites(t, client))
+
+			// The pending flight is rescheduled from now, and later
+			// retransmissions back off from the new interval instead of the hour.
+			const interval = 100 * time.Millisecond
+			set := time.Now()
+			require.NoError(t, client.SetRetransmitInterval(interval))
+			requireDetachedEventReady(t, client)
+			first := time.Now()
+			require.Equal(t, 1, countDetachedWrites(t, client))
+			assert.GreaterOrEqual(t, first.Sub(set), interval)
+
+			requireDetachedEventReady(t, client)
+			require.Equal(t, 1, countDetachedWrites(t, client))
+			assert.GreaterOrEqual(t, time.Since(first), 2*interval)
+		})
+	}
+}
+
+func countDetachedWrites(t *testing.T, conn *DetachedConn) int {
+	t.Helper()
+
+	writes := 0
+	for event := conn.NextEvent(); event.Kind != DetachedNoEvent; event = conn.NextEvent() {
+		if event.Kind == DetachedWriteDatagrams {
+			require.NotEmpty(t, event.Datagrams)
+			writes++
+		}
+	}
+
+	return writes
+}
+
 func TestDetachedConnValidInputCancelsPendingRetransmit(t *testing.T) { //nolint:cyclop
 	certificate, err := selfsign.GenerateSelfSigned()
 	require.NoError(t, err)
@@ -2290,6 +2347,52 @@ func TestDiscardMalformedDatagrams(t *testing.T) {
 		summary, err := conn.processDatagram(t.Context(), []byte{byte(value)}, nil, &readBufferLease{conn: conn})
 		require.NoError(t, err)
 		assert.Equal(t, datagramProcessingSummary{}, summary)
+	}
+}
+
+// webrtc-rs and old pion servers send supported_groups in the DTLS 1.2
+// ServerHello; the client must ignore it, as BoringSSL and OpenSSL do.
+// A WARP client offers DTLS 1.2-1.3 and a webrtc-rs server answers 1.2.
+func TestHandshake12AcceptsSupportedGroupsInServerHello(t *testing.T) {
+	addSupportedGroups := func(serverHello handshake.MessageServerHello) handshake.Message {
+		serverHello.Extensions = append(serverHello.Extensions, &extension.SupportedGroups{
+			Groups: []elliptic.Curve{elliptic.P256, elliptic.X25519, elliptic.P384},
+		})
+
+		return &serverHello
+	}
+	for _, tc := range []struct {
+		name          string
+		clientOptions []ClientOption
+	}{
+		{
+			name:          "client offers DTLS 1.2",
+			clientOptions: []ClientOption{WithInsecureSkipVerify(true), WithMaxVersion(protocol.Version1_2)},
+		},
+		{
+			name: "client offers DTLS 1.2-1.3",
+			clientOptions: []ClientOption{
+				WithInsecureSkipVerify(true),
+				WithMaxVersion(protocol.Version1_3),
+				WithEllipticCurves(elliptic.X25519, elliptic.X25519MLKEM768, elliptic.P384, elliptic.P256),
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Cleanup(test.CheckRoutines(t))
+			defer test.TimeOut(10 * time.Second).Stop()
+
+			certificate, err := selfsign.GenerateSelfSigned()
+			require.NoError(t, err)
+			client, server := handshakePair(t,
+				tc.clientOptions,
+				[]ServerOption{WithCertificates(certificate), WithMaxVersion(protocol.Version1_2), WithServerHelloMessageHook(addSupportedGroups)},
+			)
+			for _, result := range []handshakeResult{client, server} {
+				require.NoError(t, result.configErr)
+				require.NoError(t, result.handshakeError)
+			}
+		})
 	}
 }
 
