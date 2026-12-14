@@ -104,6 +104,15 @@ func TestUnknownExtensionPreservedByContext(t *testing.T) {
 	}
 }
 
+func TestSupportedGroupsInServerHello12IsKeptRaw(t *testing.T) {
+	raw := rawExtensionValue(t, &extension.SupportedGroups{Groups: []elliptic.Curve{elliptic.X25519, elliptic.P256}})
+
+	decoded, err := DecodeRawExtensions([]extension.Raw{raw}, ContextServerHello12)
+	require.NoError(t, err)
+	require.Len(t, decoded, 1)
+	assert.Equal(t, raw, decoded[0])
+}
+
 func TestServerNameIsNotAllowedInOrdinaryCertificateRequest(t *testing.T) {
 	_, err := DecodeRawExtensions([]extension.Raw{{Type: extension.TypeServerName}, rawExtensionValue(t, &extension.SignatureAlgorithms{Schemes: []uint16{0x0403}})}, ContextCertificateRequest)
 	assert.ErrorIs(t, err, dtlserrors.ErrExtensionNotAllowed)
@@ -265,7 +274,7 @@ func allExtensionContexts() []Context {
 func expectedExtensionRegistry() map[extension.Type]map[Context]extensionPayloadValue {
 	return map[extension.Type]map[Context]extensionPayloadValue{
 		extension.TypeServerName:            {ContextClientHello: &extension.ServerNameOffer{}, ContextServerHello12: &extension.ServerNameAck{}, ContextEncryptedExtensions: &extension.ServerNameAck{}},
-		extension.TypeSupportedGroups:       {ContextClientHello: &extension.SupportedGroups{}, ContextEncryptedExtensions: &extension.SupportedGroups{}},
+		extension.TypeSupportedGroups:       {ContextClientHello: &extension.SupportedGroups{}, ContextServerHello12: nil, ContextEncryptedExtensions: &extension.SupportedGroups{}},
 		extension.TypeSupportedPointFormats: {ContextClientHello: &extension12.SupportedPointFormats{}, ContextServerHello12: &extension12.SupportedPointFormats{}},
 		extension.TypeSignatureAlgorithms:   {ContextClientHello: &extension.SignatureAlgorithms{}, ContextCertificateRequest: &extension.SignatureAlgorithms{}},
 		extension.TypeUseSRTP:               {ContextClientHello: &extension.SRTPOffer{}, ContextServerHello12: &extension.SRTPSelection{}, ContextEncryptedExtensions: &extension.SRTPSelection{}},

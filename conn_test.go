@@ -2350,6 +2350,31 @@ func TestDiscardMalformedDatagrams(t *testing.T) {
 	}
 }
 
+// webrtc-rs and old pion servers send supported_groups in the DTLS 1.2
+// ServerHello; the client must ignore it, as BoringSSL and OpenSSL do.
+func TestHandshake12AcceptsSupportedGroupsInServerHello(t *testing.T) {
+	t.Cleanup(test.CheckRoutines(t))
+	defer test.TimeOut(10 * time.Second).Stop()
+
+	certificate, err := selfsign.GenerateSelfSigned()
+	require.NoError(t, err)
+	addSupportedGroups := func(serverHello handshake.MessageServerHello) handshake.Message {
+		serverHello.Extensions = append(serverHello.Extensions, &extension.SupportedGroups{
+			Groups: []elliptic.Curve{elliptic.P256, elliptic.X25519, elliptic.P384},
+		})
+
+		return &serverHello
+	}
+	client, server := handshakePair(t,
+		[]ClientOption{WithInsecureSkipVerify(true), WithMaxVersion(protocol.Version1_2)},
+		[]ServerOption{WithCertificates(certificate), WithMaxVersion(protocol.Version1_2), WithServerHelloMessageHook(addSupportedGroups)},
+	)
+	for _, result := range []handshakeResult{client, server} {
+		require.NoError(t, result.configErr)
+		require.NoError(t, result.handshakeError)
+	}
+}
+
 func TestHandleIncomingPacketControlRecordEpoch(t *testing.T) {
 	t.Cleanup(test.CheckRoutines(t))
 	defer test.TimeOut(10 * time.Second).Stop()
