@@ -491,7 +491,13 @@ func WithSupportedProtocols(protocols ...string) Option {
 	return sliceOption(func(c *dtlsConfig) *[]string { return &c.SupportedProtocols }, protocols, dtlserrors.ErrEmptySupportedProtocols)
 }
 
-// WithEllipticCurves sets the elliptic curves in preference order.
+// WithEllipticCurves sets the elliptic curves (key exchange groups), in
+// order of preference. A client lists them in this order in supported_groups.
+// A DTLS 1.3 server picks its most preferred group the client supports. If
+// the client sent no key share for it, the server takes its most preferred
+// group the client did send a share for, unless that would trade a
+// post-quantum group for a classical one, and only otherwise sends a
+// HelloRetryRequest.
 // For functional options, an explicitly empty slice is not allowed.
 // Clients default to X25519, X25519MLKEM768, P-256, P-384 and send a key
 // share for the first. Servers, and clients with early data enabled, default

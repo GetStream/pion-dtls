@@ -663,11 +663,16 @@ func TestSelectRemoteVersionActivatesChosenState(t *testing.T) {
 type connWithCallback struct {
 	*packetTestConn
 	onWrite func([]byte)
+	// drop reports whether a write is lost on the wire.
+	drop func([]byte) bool
 }
 
 func (c *connWithCallback) WriteTo(b []byte, addr net.Addr) (int, error) {
 	if c.onWrite != nil {
 		c.onWrite(b)
+	}
+	if c.drop != nil && c.drop(b) {
+		return len(b), nil
 	}
 
 	return c.packetTestConn.WriteTo(b, addr)
@@ -2079,6 +2084,58 @@ func TestDetachedConnEventReadyCoalesces(t *testing.T) {
 	requireDetachedEventReady(t, conn)
 }
 
+func TestDetachedConnSetRetransmitInterval(t *testing.T) {
+	for name, versions := range map[string][2]protocol.Version{
+		"DTLS12":    {protocol.Version1_2, protocol.Version1_2},
+		"DTLS13":    {protocol.Version1_3, protocol.Version1_3},
+		"DualStack": {protocol.Version1_2, protocol.Version1_3},
+	} {
+		t.Run(name, func(t *testing.T) {
+			client, err := DetachedClient(
+				&net.UDPAddr{IP: net.IPv4(192, 0, 2, 2), Port: 5555},
+				WithInsecureSkipVerify(true),
+				WithMinVersion(versions[0]),
+				WithMaxVersion(versions[1]),
+				WithFlightInterval(time.Hour),
+			)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = client.Close() })
+			require.ErrorIs(t, client.SetRetransmitInterval(0), dtlserrors.ErrInvalidFlightInterval)
+
+			require.NoError(t, client.Start(t.Context()))
+			require.Equal(t, 1, countDetachedWrites(t, client))
+
+			// The pending flight is rescheduled from now, and later
+			// retransmissions back off from the new interval instead of the hour.
+			const interval = 100 * time.Millisecond
+			set := time.Now()
+			require.NoError(t, client.SetRetransmitInterval(interval))
+			requireDetachedEventReady(t, client)
+			first := time.Now()
+			require.Equal(t, 1, countDetachedWrites(t, client))
+			assert.GreaterOrEqual(t, first.Sub(set), interval)
+
+			requireDetachedEventReady(t, client)
+			require.Equal(t, 1, countDetachedWrites(t, client))
+			assert.GreaterOrEqual(t, time.Since(first), 2*interval)
+		})
+	}
+}
+
+func countDetachedWrites(t *testing.T, conn *DetachedConn) int {
+	t.Helper()
+
+	writes := 0
+	for event := conn.NextEvent(); event.Kind != DetachedNoEvent; event = conn.NextEvent() {
+		if event.Kind == DetachedWriteDatagrams {
+			require.NotEmpty(t, event.Datagrams)
+			writes++
+		}
+	}
+
+	return writes
+}
+
 func TestDetachedConnValidInputCancelsPendingRetransmit(t *testing.T) { //nolint:cyclop
 	certificate, err := selfsign.GenerateSelfSigned()
 	require.NoError(t, err)
@@ -2290,6 +2347,52 @@ func TestDiscardMalformedDatagrams(t *testing.T) {
 		summary, err := conn.processDatagram(t.Context(), []byte{byte(value)}, nil, &readBufferLease{conn: conn})
 		require.NoError(t, err)
 		assert.Equal(t, datagramProcessingSummary{}, summary)
+	}
+}
+
+// webrtc-rs and old pion servers send supported_groups in the DTLS 1.2
+// ServerHello; the client must ignore it, as BoringSSL and OpenSSL do.
+// A WARP client offers DTLS 1.2-1.3 and a webrtc-rs server answers 1.2.
+func TestHandshake12AcceptsSupportedGroupsInServerHello(t *testing.T) {
+	addSupportedGroups := func(serverHello handshake.MessageServerHello) handshake.Message {
+		serverHello.Extensions = append(serverHello.Extensions, &extension.SupportedGroups{
+			Groups: []elliptic.Curve{elliptic.P256, elliptic.X25519, elliptic.P384},
+		})
+
+		return &serverHello
+	}
+	for _, tc := range []struct {
+		name          string
+		clientOptions []ClientOption
+	}{
+		{
+			name:          "client offers DTLS 1.2",
+			clientOptions: []ClientOption{WithInsecureSkipVerify(true), WithMaxVersion(protocol.Version1_2)},
+		},
+		{
+			name: "client offers DTLS 1.2-1.3",
+			clientOptions: []ClientOption{
+				WithInsecureSkipVerify(true),
+				WithMaxVersion(protocol.Version1_3),
+				WithEllipticCurves(elliptic.X25519, elliptic.X25519MLKEM768, elliptic.P384, elliptic.P256),
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Cleanup(test.CheckRoutines(t))
+			defer test.TimeOut(10 * time.Second).Stop()
+
+			certificate, err := selfsign.GenerateSelfSigned()
+			require.NoError(t, err)
+			client, server := handshakePair(t,
+				tc.clientOptions,
+				[]ServerOption{WithCertificates(certificate), WithMaxVersion(protocol.Version1_2), WithServerHelloMessageHook(addSupportedGroups)},
+			)
+			for _, result := range []handshakeResult{client, server} {
+				require.NoError(t, result.configErr)
+				require.NoError(t, result.handshakeError)
+			}
+		})
 	}
 }
 
@@ -3231,4 +3334,138 @@ func TestReadAfterCloseNotifyWithNothingQueued(t *testing.T) {
 	server.closeNotifyReceived.Store(true)
 	_, err = server.readAfterClose(make([]byte, 16))
 	assert.ErrorIs(t, err, io.EOF)
+}
+
+type nonBlockTestTransport struct {
+	netctx.PacketConn
+	mode       atomic.Int32
+	nonBlock   atomic.Int32
+	contextual atomic.Int32
+	blocked    chan struct{}
+}
+
+var errNonBlockTest = errors.New("non-block write failed")
+
+func (p *nonBlockTestTransport) WriteToNonBlock(b []byte, addr net.Addr) (int, bool, error) {
+	p.nonBlock.Add(1)
+	switch p.mode.Load() {
+	case 1:
+		n, err := p.PacketConn.WriteToContext(context.Background(), b, addr)
+
+		return n, true, err
+	case 2:
+		return 0, true, errNonBlockTest
+	default:
+		return 0, false, nil
+	}
+}
+
+func (p *nonBlockTestTransport) WriteToContext(ctx context.Context, b []byte, addr net.Addr) (int, error) {
+	p.contextual.Add(1)
+	if p.mode.Load() == 3 {
+		p.blocked <- struct{}{}
+		<-ctx.Done()
+
+		return 0, ctx.Err()
+	}
+
+	return p.PacketConn.WriteToContext(ctx, b, addr)
+}
+
+func TestWriteNonBlockFastPath(t *testing.T) {
+	cert, err := selfsign.GenerateSelfSigned()
+	require.NoError(t, err)
+	a, b := packetPipe()
+	client, err := Client(a, a.RemoteAddr(), WithInsecureSkipVerify(true))
+	require.NoError(t, err)
+	transport := &nonBlockTestTransport{PacketConn: client.nextConn, blocked: make(chan struct{}, 1)}
+	client.nextConn = transport
+	client.nonBlock = transport
+	server, err := Server(b, b.RemoteAddr(), WithCertificates(cert))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Close(); _ = server.Close(); _ = a.Close(); _ = b.Close() })
+
+	done := make(chan error, 1)
+	go func() { done <- client.Handshake() }()
+	require.NoError(t, server.Handshake())
+	require.NoError(t, <-done)
+
+	write := func(mode int32) (nonBlock, contextual int32, err error) {
+		transport.mode.Store(mode)
+		nb, ctxCalls := transport.nonBlock.Load(), transport.contextual.Load()
+		_, err = client.Write([]byte("hello"))
+
+		return transport.nonBlock.Load() - nb, transport.contextual.Load() - ctxCalls, err
+	}
+
+	t.Run("handled", func(t *testing.T) {
+		nonBlock, contextual, err := write(1)
+		require.NoError(t, err)
+		require.Equal(t, int32(1), nonBlock)
+		require.Zero(t, contextual)
+		buf := make([]byte, 16)
+		require.NoError(t, server.SetReadDeadline(time.Now().Add(5*time.Second)))
+		n, err := server.Read(buf)
+		require.NoError(t, err)
+		require.Equal(t, "hello", string(buf[:n]))
+	})
+
+	t.Run("fallback", func(t *testing.T) {
+		nonBlock, contextual, err := write(0)
+		require.NoError(t, err)
+		require.Equal(t, int32(1), nonBlock)
+		require.Equal(t, int32(1), contextual)
+	})
+
+	t.Run("error", func(t *testing.T) {
+		nonBlock, contextual, err := write(2)
+		require.ErrorIs(t, err, errNonBlockTest)
+		require.Equal(t, int32(1), nonBlock)
+		require.Zero(t, contextual)
+	})
+
+	t.Run("deadline while blocked", func(t *testing.T) {
+		result := make(chan error, 1)
+		go func() {
+			_, _, err := write(3)
+			result <- err
+		}()
+		select {
+		case <-transport.blocked:
+		case <-time.After(5 * time.Second):
+			require.FailNow(t, "write did not reach the transport")
+		}
+		require.NoError(t, client.SetWriteDeadline(time.Now().Add(-time.Second)))
+		transport.mode.Store(0)
+		select {
+		case err := <-result:
+			require.ErrorIs(t, err, dtlserrors.ErrDeadlineExceeded)
+		case <-time.After(5 * time.Second):
+			require.FailNow(t, "write did not return after deadline")
+		}
+	})
+}
+
+type nonBlockPacketConn struct {
+	net.PacketConn
+}
+
+func (c *nonBlockPacketConn) WriteToNonBlock(b []byte, addr net.Addr) (int, bool, error) {
+	return 0, false, nil
+}
+
+func TestNonBlockWriterDetected(t *testing.T) {
+	a, b := packetPipe()
+	t.Cleanup(func() { _ = a.Close(); _ = b.Close() })
+
+	raw := &nonBlockPacketConn{PacketConn: a}
+	client, err := Client(raw, a.RemoteAddr(), WithInsecureSkipVerify(true))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Close() })
+	require.Same(t, raw, client.nonBlock)
+
+	plain, err := Client(b, b.RemoteAddr(), WithInsecureSkipVerify(true))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = plain.Close() })
+	require.Nil(t, plain.nonBlock)
 }
